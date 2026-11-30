@@ -211,7 +211,13 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..4 {
+            let default_workers = crate::cores::topology().recommended_ahead_workers();
+            let count = std::env::var("VICTORY_AHEAD_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(default_workers)
+                .clamp(1, 8);
+            for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
@@ -244,6 +250,7 @@ impl Worker {
     }
 
     fn work(self) {
+        crate::cores::keep_on_efficiency_cores("uploads ahead");
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();

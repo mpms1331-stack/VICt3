@@ -65,6 +65,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Mesh-to-Compute emulation layout and synthetic vertex puller when an
+    /// `ms_6_6` program was lowered to `cs_6_6`.
+    pub mesh_emul: Option<super::mesh_emul::EmulatedMeshInfo>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -259,6 +262,23 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// Cached entry-block values loaded from `SLOT_MESH_META` (`t248, space 1`)
+/// for an emulated mesh compute shader (`{ base_vert_bytes, base_prim_idx,
+/// base_prim_bytes, group_offset }`) plus `SV_GroupID.x`.
+#[derive(Clone, Copy)]
+struct MeshEmulMeta {
+    local_gx: V,
+    base_vert_bytes: V,
+    base_prim_idx: V,
+    base_prim_bytes: V,
+    group_offset: V,
+}
+
+struct MeshEmulState {
+    layout: super::mesh_emul::MeshEmulLayout,
+    meta: Option<MeshEmulMeta>,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -321,6 +341,13 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh-to-Compute emulation state when lowering `ms_6_6` as `cs_6_6`.
+    mesh_emul: Option<MeshEmulState>,
+    /// Pixel shader per-primitive layout when paired with an emulated mesh shader
+    /// whose `prim_stride > 0`.
+    emul_ps_layout: Option<super::mesh_emul::MeshEmulLayout>,
+    /// Cached `(SV_PrimitiveID, base_prim_bytes)` loaded in `entry` for PS `PSG1` emulation.
+    emul_ps_meta: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1159,6 +1186,10 @@ thread_local! {
     /// Whether first halves of interpolations are evaluated as the pair
     /// they start ([`with_first_half_pairs`]).
     static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Optional mesh-emulation per-primitive layout active while translating a
+    /// paired pixel shader (`translate_ps_for_mesh_emul`).
+    static MESH_EMUL_PS_PRIMS: std::cell::RefCell<Option<super::mesh_emul::MeshEmulLayout>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `translate` with first halves of interpolations evaluated as the
@@ -1168,6 +1199,18 @@ pub(super) fn with_first_half_pairs<R>(translate: impl FnOnce() -> R) -> R {
     let before = FIRST_HALF_PAIRS.replace(true);
     let result = translate();
     FIRST_HALF_PAIRS.set(before);
+    result
+}
+
+/// Runs `translate` with pixel-shader per-primitive (`PSG1`) inputs redirected
+/// to read from `SLOT_MESH_PRIMS` indexed by `SV_PrimitiveID` + `SLOT_MESH_META`.
+pub(super) fn with_mesh_emul_ps_prims<R>(
+    layout: &super::mesh_emul::MeshEmulLayout,
+    translate: impl FnOnce() -> R,
+) -> R {
+    let before = MESH_EMUL_PS_PRIMS.replace(Some(layout.clone()));
+    let result = translate();
+    MESH_EMUL_PS_PRIMS.replace(before);
     result
 }
 
@@ -1590,6 +1633,22 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let mut mesh_emul = None;
+        let emul_ps_layout = if x.native.stage == HwStage::Ps {
+            MESH_EMUL_PS_PRIMS.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .filter(|l| l.prim_stride > 0)
+                    .cloned()
+            })
+        } else {
+            None
+        };
+        if let Some(ref ps_layout) = emul_ps_layout {
+            // Remove per-primitive inputs from `s.inputs` BEFORE any `loadInput`
+            // indices are allocated so vertex input IDs match `puller_vs_dxil`.
+            s.inputs.retain(|e| !ps_layout.matches_prim_element(e.row, e.col));
+        }
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -1599,6 +1658,18 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            if crate::caps::target_caps().emulate_mesh {
+                mesh_emul = Some(MeshEmulState {
+                    layout: super::mesh_emul::MeshEmulLayout::from_signatures(
+                        ms.max_vertices,
+                        ms.max_primitives,
+                        ms.threads,
+                        &s.outputs,
+                        &s.prims,
+                    ),
+                    meta: None,
+                });
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -1634,6 +1705,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let writes_uavs = writes_uavs || mesh_emul.is_some();
         Lower {
             s,
             x,
@@ -1722,6 +1794,9 @@ impl<'a> Lower<'a> {
             halves,
             wave_base: None,
             flat: None,
+            mesh_emul,
+            emul_ps_layout,
+            emul_ps_meta: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2507,6 +2582,22 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        let mesh_emul = if let Some(mut emul) = self.mesh_emul.take() {
+            emul.layout.update_usage(&self.s.outputs, &self.s.prims);
+            let puller_vs_dxil = super::mesh_emul::build_vertex_puller_vs(&emul.layout)
+                .map_err(Stop::Fail)?;
+            // Emit the lowered mesh program as a standard SM 6.6 compute shader (`cs_6_6`).
+            self.s.mesh = None;
+            self.s.outputs.clear();
+            self.s.prims.clear();
+            self.s.inputs.clear();
+            Some(super::mesh_emul::EmulatedMeshInfo {
+                layout: emul.layout,
+                puller_vs_dxil,
+            })
+        } else {
+            None
+        };
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2527,6 +2618,7 @@ impl<'a> Lower<'a> {
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
+            mesh_emul,
         })
     }
 
@@ -2628,11 +2720,29 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
+            Input::GroupId(c) => {
+                if c == 0 && self.mesh_emul.is_some() {
+                    let meta = self.ensure_mesh_emul_meta();
+                    return Val::I32(
+                        self.s
+                            .m
+                            .bin(self.s.entry, Bin::Add, meta.local_gx, meta.group_offset),
+                    );
+                }
+                return self.compute_id("groupId.i32", 94, c);
+            }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
-                    unreachable!()
+                let g = if self.mesh_emul.is_some() {
+                    let meta = self.ensure_mesh_emul_meta();
+                    self.s
+                        .m
+                        .bin(self.s.entry, Bin::Add, meta.local_gx, meta.group_offset)
+                } else {
+                    let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                        unreachable!()
+                    };
+                    g
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
@@ -4683,6 +4793,55 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if self.mesh_emul.is_some() {
+            // Compute-emulated mesh path: load slice header from SLOT_MESH_META,
+            // register ring UAV handles, and initialize all primitive index slots
+            // for this mesh group to degenerate (0, 0, 0) triangles so unwritten
+            // primitives are always culled.
+            let meta = self.ensure_mesh_emul_meta();
+            let prim_stride = self.mesh_emul.as_ref().unwrap().layout.prim_stride;
+            let _ = self.s.root_uav_handle(super::shader::SLOT_MESH_VERTS);
+            let idx_h = self.s.root_uav_handle(super::shader::SLOT_MESH_INDICES);
+            if prim_stride > 0 {
+                let _ = self.s.root_uav_handle(super::shader::SLOT_MESH_PRIMS);
+            }
+            let flat = self.mesh_thread();
+            let p_max = self.s.m.i32(mesh.max_primitives);
+            let z = self.s.m.i32(0);
+            let undef = self.s.m.undef(self.s.t.i32);
+            let mask3 = self.s.m.i8(0x7);
+            let align4 = self.s.m.i32(4);
+            let k12 = self.s.m.i32(12);
+            let void = self.s.t.void;
+            let group_prim_base = self.s.m.bin(self.cur, Bin::Mul, meta.local_gx, p_max);
+            let chunk_prim_base = self.s.m.bin(self.cur, Bin::Add, meta.base_prim_idx, group_prim_base);
+
+            let passes = mesh.max_primitives.div_ceil(threads.max(1));
+            for pass in 0..passes {
+                let index = if pass == 0 {
+                    flat
+                } else {
+                    let past = self.s.m.i32(pass * threads);
+                    self.s.m.bin(self.cur, Bin::Add, flat, past)
+                };
+                let guard = ((pass + 1) * threads > mesh.max_primitives)
+                    .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p_max));
+                let at = self.begin_guarded(guard);
+                let c = self.cur;
+                let prim_idx = self.s.m.bin(c, Bin::Add, chunk_prim_base, index);
+                let byte_addr = self.s.m.bin(c, Bin::Mul, prim_idx, k12);
+                self.s.op(
+                    c,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[idx_h, byte_addr, undef, z, z, z, undef, mask3, align4],
+                );
+                self.end_guarded(at, &[]);
+            }
+            return Ok(());
+        }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
@@ -4741,6 +4900,50 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// Loads and caches the Mesh-to-Compute slice header from `SLOT_MESH_META`
+    /// (`{ base_vert_bytes, base_prim_idx, base_prim_bytes, group_offset }`)
+    /// plus `SV_GroupID.x` in the entry block.
+    fn ensure_mesh_emul_meta(&mut self) -> MeshEmulMeta {
+        if let Some(meta) = self.mesh_emul.as_ref().and_then(|m| m.meta) {
+            return meta;
+        }
+        let entry = self.s.entry;
+        let i32t = self.s.t.i32;
+        let res_ret = self.s.t.res_ret;
+        let zero = self.s.m.i32(0);
+        let undef = self.s.m.undef(i32t);
+        let mask_all = self.s.m.i8(0xF);
+        let align4 = self.s.m.i32(4);
+
+        let local_gx = self
+            .s
+            .op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        let meta_h = self.s.root_srv_handle(super::shader::SLOT_MESH_META);
+        let raw = self.s.op(
+            entry,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res_ret,
+            139,
+            &[meta_h, zero, undef, mask_all, align4],
+        );
+        let load_u32 = |s: &mut Shader, ch: u32| {
+            let f = s.m.extract(entry, raw, ch);
+            s.m.cast(entry, Cast::Bitcast, f, i32t)
+        };
+        let meta = MeshEmulMeta {
+            local_gx,
+            base_vert_bytes: load_u32(&mut self.s, 0),
+            base_prim_idx: load_u32(&mut self.s, 1),
+            base_prim_bytes: load_u32(&mut self.s, 2),
+            group_offset: load_u32(&mut self.s, 3),
+        };
+        if let Some(st) = self.mesh_emul.as_mut() {
+            st.meta = Some(meta);
+        }
+        meta
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -10708,6 +10911,66 @@ impl<'a> Lower<'a> {
 
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
+        // When paired with an emulated mesh shader that produces per-primitive
+        // (`PSG1`) attributes, redirect reads of those rows to `SLOT_MESH_PRIMS`
+        // indexed by hardware `SV_PrimitiveID` + `SLOT_MESH_META` dword 2.
+        if let Some((prim_stride, elem_off)) = self
+            .emul_ps_layout
+            .as_ref()
+            .and_then(|l| l.find_prim_offset(u32::from(row), ch).map(|off| (l.prim_stride, off)))
+        {
+            let (prim_id, base_prim_bytes) = if let Some(pair) = self.emul_ps_meta {
+                pair
+            } else {
+                let entry = self.s.entry;
+                let i32t = self.s.t.i32;
+                let res_ret = self.s.t.res_ret;
+                let undef = self.s.m.undef(i32t);
+                let mask1 = self.s.m.i8(1);
+                let align4 = self.s.m.i32(4);
+                let off8 = self.s.m.i32(8);
+                let pid = self
+                    .s
+                    .op(entry, "primitiveID.i32", Attr::ReadNone, i32t, 108, &[]);
+                let meta_h = self.s.root_srv_handle(super::shader::SLOT_MESH_META);
+                let raw = self.s.op(
+                    entry,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res_ret,
+                    139,
+                    &[meta_h, off8, undef, mask1, align4],
+                );
+                let f = self.s.m.extract(entry, raw, 0);
+                let base = self.s.m.cast(entry, Cast::Bitcast, f, i32t);
+                self.emul_ps_meta = Some((pid, base));
+                (pid, base)
+            };
+            let c = self.cur;
+            let i32t = self.s.t.i32;
+            let res_ret = self.s.t.res_ret;
+            let stride_v = self.s.m.i32(prim_stride);
+            let scaled = self.s.m.bin(c, Bin::Mul, prim_id, stride_v);
+            let mut addr = self.s.m.bin(c, Bin::Add, base_prim_bytes, scaled);
+            if elem_off != 0 {
+                let off_v = self.s.m.i32(elem_off);
+                addr = self.s.m.bin(c, Bin::Add, addr, off_v);
+            }
+            let prims_h = self.s.root_srv_handle(super::shader::SLOT_MESH_PRIMS);
+            let undef = self.s.m.undef(i32t);
+            let mask1 = self.s.m.i8(1);
+            let align4 = self.s.m.i32(4);
+            let raw = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res_ret,
+                139,
+                &[prims_h, addr, undef, mask1, align4],
+            );
+            let f = self.s.m.extract(c, raw, 0);
+            return Ok(self.s.m.cast(c, Cast::Bitcast, f, i32t));
+        }
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
@@ -10957,7 +11220,7 @@ impl<'a> Lower<'a> {
 
                 let zero32 = self.s.m.i32(0);
                 let one32 = self.s.m.i32(1);
-                let max_spin = self.s.m.i32(1024);
+                let max_spin = self.s.m.i32(256);
                 let k_false = self.s.m.bool(false);
                 let k_true = self.s.m.bool(true);
                 let fence_mode = self.s.m.i32(2);
@@ -12520,6 +12783,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        let emul_mesh = mesh && self.mesh_emul.is_some();
         let (name, opcode) = match (mesh, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
@@ -12542,6 +12806,66 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            if emul_mesh {
+                // Mesh-to-Compute emulation: write raw 32-bit bits directly into
+                // SLOT_MESH_VERTS or SLOT_MESH_PRIMS at this thread's record slot.
+                let meta = self.ensure_mesh_emul_meta();
+                let (stride, max_count, elem_off, uav_slot, base_bytes) = {
+                    let layout = &self.mesh_emul.as_ref().unwrap().layout;
+                    if primitive {
+                        let Some(off) = layout.prim_elem_offset(id, col) else {
+                            continue;
+                        };
+                        if layout.prim_stride == 0 {
+                            continue;
+                        }
+                        (
+                            layout.prim_stride,
+                            layout.max_primitives,
+                            off,
+                            super::shader::SLOT_MESH_PRIMS,
+                            meta.base_prim_bytes,
+                        )
+                    } else {
+                        let Some(off) = layout.vertex_elem_offset(id, col) else {
+                            continue;
+                        };
+                        (
+                            layout.vertex_stride,
+                            layout.max_vertices,
+                            off,
+                            super::shader::SLOT_MESH_VERTS,
+                            meta.base_vert_bytes,
+                        )
+                    }
+                };
+                let flat = self.mesh_thread();
+                let c = self.cur;
+                let max_v = self.s.m.i32(max_count);
+                let group_base = self.s.m.bin(c, Bin::Mul, meta.local_gx, max_v);
+                let rec_idx = self.s.m.bin(c, Bin::Add, group_base, flat);
+                let stride_v = self.s.m.i32(stride);
+                let rec_off = self.s.m.bin(c, Bin::Mul, rec_idx, stride_v);
+                let mut addr = self.s.m.bin(c, Bin::Add, base_bytes, rec_off);
+                if elem_off != 0 {
+                    let off_v = self.s.m.i32(elem_off);
+                    addr = self.s.m.bin(c, Bin::Add, addr, off_v);
+                }
+                let uav_h = self.s.root_uav_handle(uav_slot);
+                let undef = self.s.m.undef(self.s.t.i32);
+                let mask1 = self.s.m.i8(1);
+                let align4 = self.s.m.i32(4);
+                let void = self.s.t.void;
+                self.s.op(
+                    c,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[uav_h, addr, undef, x, undef, undef, undef, mask1, align4],
+                );
+                continue;
+            }
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -12622,6 +12946,54 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if self.mesh_emul.is_some() {
+            // Convert local meshlet vertex indices into global chunk vertex
+            // indices (`local_gx * max_vertices + i`) and write 3 u32s to
+            // SLOT_MESH_INDICES; culled triangles write (0, 0, 0).
+            let meta = self.ensure_mesh_emul_meta();
+            let (max_verts, max_prims) = {
+                let l = &self.mesh_emul.as_ref().unwrap().layout;
+                (l.max_vertices, l.max_primitives)
+            };
+            let max_v = self.s.m.i32(max_verts);
+            let max_p = self.s.m.i32(max_prims);
+            let group_base_vert = self.s.m.bin(c, Bin::Mul, meta.local_gx, max_v);
+            let mut global_idx = [z; 3];
+            for k in 0..3 {
+                let g = self.s.m.bin(c, Bin::Add, group_base_vert, indices[k]);
+                global_idx[k] = self.s.m.select(c, culled, z, g);
+            }
+            let group_base_prim = self.s.m.bin(c, Bin::Mul, meta.local_gx, max_p);
+            let prim_in_chunk = self.s.m.bin(c, Bin::Add, group_base_prim, flat);
+            let prim_abs = self.s.m.bin(c, Bin::Add, meta.base_prim_idx, prim_in_chunk);
+            let k12 = self.s.m.i32(12);
+            let byte_addr = self.s.m.bin(c, Bin::Mul, prim_abs, k12);
+            let idx_h = self.s.root_uav_handle(super::shader::SLOT_MESH_INDICES);
+            let undef = self.s.m.undef(self.s.t.i32);
+            let mask3 = self.s.m.i8(0x7);
+            let align4 = self.s.m.i32(4);
+            let void = self.s.t.void;
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[
+                    idx_h,
+                    byte_addr,
+                    undef,
+                    global_idx[0],
+                    global_idx[1],
+                    global_idx[2],
+                    undef,
+                    mask3,
+                    align4,
+                ],
+            );
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let mut args = vec![flat];
         for i in indices {

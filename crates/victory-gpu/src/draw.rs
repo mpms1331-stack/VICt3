@@ -15,14 +15,25 @@ use victory_shader::{ResourceType, RootType, UsedResource};
 
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R32_UINT};
 use windows::core::Interface;
 
-use crate::host::HostList;
+use crate::host::{HostList, transition};
 use crate::object::This;
-use crate::pipeline::host::HostPipeline;
+use crate::pipeline::host::{HostPipeline, Stage};
+
+/// Intermediate GPU buffer addresses bound during a Mesh-to-Compute emulated pass.
+#[derive(Clone, Copy)]
+struct MeshEmulBindings {
+    meta_va: u64,
+    verts_va: u64,
+    indices_va: u64,
+    prims_va: u64,
+}
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
@@ -1578,6 +1589,12 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
+        self.prepare_targets_for_draw(list);
+        true
+    }
+
+    /// Transitions the bound colour and depth targets into their draw states.
+    fn prepare_targets_for_draw(&self, list: &HostList) {
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -1602,23 +1619,11 @@ impl State {
             };
             crate::list::ensure_state(list, self.depth as This, state);
         }
-        true
     }
 
-    /// A descriptor a shader reads through a table: its host slot made if
-    /// it changed, constant data copied, textures made readable.
-    /// What draws and dispatches share: heaps, our root signature, the
-    /// pipeline, and per stage the user data, root views and the
-    /// descriptors its tables hold.
-    /// False if the draw or dispatch must not run: a root SRV it reads
-    /// could not be given a view.
-    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+    /// Ensures shader-visible view and sampler heaps are bound on `list`.
+    fn ensure_heaps_bound(&mut self, list: &HostList, p: &HostPipeline) {
         let l = &list.list;
-        // Textures picked by index, before anything asks for them.
-        self.early_textures(list, p, compute);
-        if crate::host::walls_trace() {
-            self.walls_census(p, compute);
-        }
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
@@ -1669,6 +1674,353 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
+    }
+
+    /// Binds one translated stage's tables, user data, root CBVs, root SRVs,
+    /// and root UAVs.
+    ///
+    /// `title_compute` selects whether the title's root arguments come from its
+    /// compute or graphics root state (always `false` for graphics and emulated
+    /// mesh shaders). `host_compute` selects whether host D3D12 commands target
+    /// the compute or graphics root signature (`true` for the lowered compute
+    /// pass of an emulated mesh draw).
+    fn bind_stage(
+        &mut self,
+        list: &HostList,
+        stage: &Stage,
+        title_compute: bool,
+        host_compute: bool,
+        mesh_emul: Option<MeshEmulBindings>,
+    ) -> bool {
+        let l = &list.list;
+        let t = stage.translated();
+        STORES.set(t.stores);
+        if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
+            crate::picked::runs_in(list);
+        }
+        let made = self.tables(list, &t.tables, title_compute);
+        STORES.set(true);
+        if made.iter().any(|m| m.1 == u32::MAX) {
+            once!("a draw whose descriptor table found no free slots is dropped");
+            return false;
+        }
+        if stage.shader.ambient.is_some() {
+            self.ambient_tables.clear();
+            self.ambient_tables.extend(made.iter().copied());
+        }
+        // What the shader stores through root views and raw addresses is
+        // copied back into title memory afterwards.
+        let writes = (t.stores || !write_skip())
+            && !crate::pipeline::builder_quarantined(self.pipeline as This);
+        // Title memory by address: what the shader finds it by.
+        let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+            // Only through a store by address: what it stores through
+            // views is declared with them.
+            let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                crate::memory::Use::Builds { back: writes }
+            } else {
+                crate::memory::Use::Reads
+            };
+            let Some(ready) = self.memory_ready(list, &t, title_compute, use_) else {
+                once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                return false;
+            };
+            Some(ready)
+        } else {
+            None
+        };
+        if let Some((param, dwords)) = stage.user_data {
+            // (A root signature holds 64 dwords.)
+            let mut room = [0u32; 64];
+            let mut more = Vec::new();
+            let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                Some(values) => values,
+                None => {
+                    more.resize(dwords as usize, 0);
+                    &mut more
+                }
+            };
+            for u in &t.host.user_data {
+                if let RootType::Other(kind) = u.root {
+                    values[u.index as usize] =
+                        self.host_word(title_compute, kind, u.slot, u.dword, memory.as_ref());
+                    continue;
+                }
+                let fresh = made
+                    .iter()
+                    .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                values[u.index as usize] = match fresh {
+                    Some(&(_, offset)) => offset,
+                    None => self.user_value(title_compute, u.slot, u.root, u.dword),
+                };
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                self.user.clear();
+                self.user.extend_from_slice(values);
+            }
+            // SAFETY: an open list; `values` covers the parameter.
+            unsafe {
+                if host_compute {
+                    l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                } else {
+                    l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                }
+            }
+        }
+        for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+            for &(slot, param) in views {
+                if srv && slot == victory_shader::emit::SLOT_MESH_META {
+                    let Some(m) = mesh_emul else {
+                        once!("emulated mesh meta slot requested without mesh emulation bindings");
+                        return false;
+                    };
+                    // SAFETY: an open list; the mesh emulation meta slice lives in Host's pool.
+                    unsafe {
+                        if host_compute {
+                            l.SetComputeRootShaderResourceView(param, m.meta_va);
+                        } else {
+                            l.SetGraphicsRootShaderResourceView(param, m.meta_va);
+                        }
+                    }
+                    continue;
+                }
+                if srv && slot == victory_shader::emit::SLOT_MESH_VERTS {
+                    let Some(m) = mesh_emul else {
+                        once!("emulated mesh verts SRV slot requested without mesh emulation bindings");
+                        return false;
+                    };
+                    // SAFETY: an open list; the mesh emulation verts ring lives in Host's pool.
+                    unsafe {
+                        if host_compute {
+                            l.SetComputeRootShaderResourceView(param, m.verts_va);
+                        } else {
+                            l.SetGraphicsRootShaderResourceView(param, m.verts_va);
+                        }
+                    }
+                    continue;
+                }
+                if srv && slot == victory_shader::emit::SLOT_MESH_PRIMS {
+                    let Some(m) = mesh_emul else {
+                        once!("emulated mesh prims SRV slot requested without mesh emulation bindings");
+                        return false;
+                    };
+                    // SAFETY: an open list; the mesh emulation prims ring lives in Host's pool.
+                    unsafe {
+                        if host_compute {
+                            l.SetComputeRootShaderResourceView(param, m.prims_va);
+                        } else {
+                            l.SetGraphicsRootShaderResourceView(param, m.prims_va);
+                        }
+                    }
+                    continue;
+                }
+                if srv && slot == victory_shader::emit::SLOT_MEMORY {
+                    // Ours: the directory of title memory by address.
+                    if let Some(m) = &memory {
+                        // SAFETY: an open list; the directory lives as
+                        // long as the process and the list holds it.
+                        unsafe {
+                            if host_compute {
+                                l.SetComputeRootShaderResourceView(param, m.directory);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, m.directory);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if srv && slot == victory_shader::emit::SLOT_STRIDES {
+                    // Ours, not the title's: the shader picks buffers
+                    // from the view heap by an index it computes.
+                    match self.heap_buffers(list) {
+                        // SAFETY: an open list; the table lives as long
+                        // as the heap the list holds.
+                        Some(gpu) => unsafe {
+                            if host_compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
+                        },
+                        None => once!("a shader picks buffers from a view heap that is not set"),
+                    }
+                    continue;
+                }
+                if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                    // Ours: the shader inspects typed view kinds for its
+                    // descriptor tables only (already mirrored by `tables`),
+                    // so bind the strides buffer without sweeping the heap.
+                    match self.heap_strides(list) {
+                        // SAFETY: an open list; the table lives as long
+                        // as the heap the list holds.
+                        Some(gpu) => unsafe {
+                            if host_compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
+                        },
+                        None => once!("a shader inspects table view kinds without a view heap set"),
+                    }
+                    continue;
+                }
+                let tabled = srv && crate::pipeline::host::bounded_root_srvs();
+                let Some(&Root::View(address)) = self.roots_ref(title_compute).get(usize::from(slot))
+                else {
+                    once!(slot, "a shader reads a root view the title did not set");
+                    // A table left unset is undefined: a null view.
+                    if tabled && !self.root_srv_table(list, None, param, host_compute, false) {
+                        return false;
+                    }
+                    continue;
+                };
+                // The shader adds the bytes a raw view begins early by.
+                let biased = srv
+                    && t.host.user_data.iter().any(|u| {
+                        u.slot == slot
+                            && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                    });
+                if tabled {
+                    if !self.root_srv_table(list, Some(address), param, host_compute, biased) {
+                        return false;
+                    }
+                    continue;
+                }
+                let Some(mut gpu) = root_view(list, address, srv) else {
+                    continue;
+                };
+                if biased {
+                    gpu -= u64::from(self.host_word(
+                        title_compute,
+                        victory_shader::emit::USER_VIEW_BIAS,
+                        slot,
+                        0,
+                        None,
+                    ));
+                }
+                // SAFETY: an open list; the address is in live memory.
+                unsafe {
+                    match (host_compute, srv) {
+                        (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                        (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                        (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+                        (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                    }
+                }
+            }
+        }
+        for &(slot, param) in &stage.root_uavs {
+            if slot == victory_shader::emit::SLOT_MESH_VERTS {
+                let Some(m) = mesh_emul else {
+                    once!("emulated mesh verts UAV slot requested without mesh emulation bindings");
+                    return false;
+                };
+                // SAFETY: an open list; the mesh emulation verts ring lives in Host's pool.
+                unsafe {
+                    if host_compute {
+                        l.SetComputeRootUnorderedAccessView(param, m.verts_va);
+                    } else {
+                        l.SetGraphicsRootUnorderedAccessView(param, m.verts_va);
+                    }
+                }
+                continue;
+            }
+            if slot == victory_shader::emit::SLOT_MESH_INDICES {
+                let Some(m) = mesh_emul else {
+                    once!("emulated mesh indices UAV slot requested without mesh emulation bindings");
+                    return false;
+                };
+                // SAFETY: an open list; the mesh emulation indices ring lives in Host's pool.
+                unsafe {
+                    if host_compute {
+                        l.SetComputeRootUnorderedAccessView(param, m.indices_va);
+                    } else {
+                        l.SetGraphicsRootUnorderedAccessView(param, m.indices_va);
+                    }
+                }
+                continue;
+            }
+            if slot == victory_shader::emit::SLOT_MESH_PRIMS {
+                let Some(m) = mesh_emul else {
+                    once!("emulated mesh prims UAV slot requested without mesh emulation bindings");
+                    return false;
+                };
+                // SAFETY: an open list; the mesh emulation prims ring lives in Host's pool.
+                unsafe {
+                    if host_compute {
+                        l.SetComputeRootUnorderedAccessView(param, m.prims_va);
+                    } else {
+                        l.SetGraphicsRootUnorderedAccessView(param, m.prims_va);
+                    }
+                }
+                continue;
+            }
+            if slot == victory_shader::emit::SLOT_FAULTS {
+                // Ours: where shaders note the pages they found empty.
+                if let Some(m) = &memory {
+                    // SAFETY: an open list; the buffer lives as long as
+                    // the process and the list holds it.
+                    unsafe {
+                        if host_compute {
+                            l.SetComputeRootUnorderedAccessView(param, m.faults);
+                        } else {
+                            l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                        }
+                    }
+                }
+                continue;
+            }
+            if slot == victory_shader::emit::SLOT_ATOMIC64_LOCKS {
+                let Some(va) = crate::host::host().and_then(|h| h.atomic64_locks_va()) else {
+                    once!(
+                        "atomic64 emulation lock buffer unavailable: dropping draw/dispatch to avoid unbound root UAV page fault"
+                    );
+                    return false;
+                };
+                // SAFETY: an open list; the lock buffer lives as long as Host.
+                unsafe {
+                    if host_compute {
+                        l.SetComputeRootUnorderedAccessView(param, va);
+                    } else {
+                        l.SetGraphicsRootUnorderedAccessView(param, va);
+                    }
+                }
+                continue;
+            }
+            let address = match self.roots_ref(title_compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) => Some(address),
+                _ => {
+                    once!(slot, "a shader writes through a root view the title did not set");
+                    None
+                }
+            };
+            if !self.root_uav(list, address, param, host_compute, writes) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A descriptor a shader reads through a table: its host slot made if
+    /// it changed, constant data copied, textures made readable.
+    /// What draws and dispatches share: heaps, our root signature, the
+    /// pipeline, and per stage the user data, root views and the
+    /// descriptors its tables hold.
+    /// False if the draw or dispatch must not run: a root SRV it reads
+    /// could not be given a view.
+    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if crate::diag::is_device_lost() {
+            return false;
+        }
+        crate::diag::note_draw();
+        let l = &list.list;
+        // Textures picked by index, before anything asks for them.
+        self.early_textures(list, p, compute);
+        if crate::host::walls_trace() {
+            self.walls_census(p, compute);
+        }
+        self.ensure_heaps_bound(list, p);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -1699,217 +2051,8 @@ impl State {
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
         for stage in &p.stages {
-            let t = stage.translated();
-            STORES.set(t.stores);
-            if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
-                crate::picked::runs_in(list);
-            }
-            let made = self.tables(list, &t.tables, compute);
-            STORES.set(true);
-            if made.iter().any(|m| m.1 == u32::MAX) {
-                once!("a draw whose descriptor table found no free slots is dropped");
+            if !self.bind_stage(list, stage, compute, compute, None) {
                 return false;
-            }
-            if stage.shader.ambient.is_some() {
-                self.ambient_tables.clear();
-                self.ambient_tables.extend(made.iter().copied());
-            }
-            // What the shader stores through root views and raw addresses is
-            // copied back into title memory afterwards.
-            let writes = (t.stores || !write_skip())
-                && !crate::pipeline::builder_quarantined(self.pipeline as This);
-            // Title memory by address: what the shader finds it by.
-            let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                // Only through a store by address: what it stores through
-                // views is declared with them.
-                let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
-                    crate::memory::Use::Builds { back: writes }
-                } else {
-                    crate::memory::Use::Reads
-                };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
-                    once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
-                    return false;
-                };
-                Some(ready)
-            } else {
-                None
-            };
-            if let Some((param, dwords)) = stage.user_data {
-                // (A root signature holds 64 dwords.)
-                let mut room = [0u32; 64];
-                let mut more = Vec::new();
-                let values: &mut [u32] = match room.get_mut(..dwords as usize) {
-                    Some(values) => values,
-                    None => {
-                        more.resize(dwords as usize, 0);
-                        &mut more
-                    }
-                };
-                for u in &t.host.user_data {
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
-                    }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match fresh {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    self.user.clear();
-                    self.user.extend_from_slice(values);
-                }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    }
-                }
-            }
-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &(slot, param) in views {
-                    if srv && slot == victory_shader::emit::SLOT_MEMORY {
-                        // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, m.directory);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if srv && slot == victory_shader::emit::SLOT_STRIDES {
-                        // Ours, not the title's: the shader picks buffers
-                        // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
-                            None => once!("a shader picks buffers from a view heap that is not set"),
-                        }
-                        continue;
-                    }
-                    if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
-                        // Ours: the shader inspects typed view kinds for its
-                        // descriptor tables only (already mirrored by `tables`),
-                        // so bind the strides buffer without sweeping the heap.
-                        match self.heap_strides(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe {
-                                if compute {
-                                    l.SetComputeRootShaderResourceView(param, gpu);
-                                } else {
-                                    l.SetGraphicsRootShaderResourceView(param, gpu);
-                                }
-                            },
-                            None => once!("a shader inspects table view kinds without a view heap set"),
-                        }
-                        continue;
-                    }
-                    let tabled = srv && crate::pipeline::host::bounded_root_srvs();
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
-                    else {
-                        once!(slot, "a shader reads a root view the title did not set");
-                        // A table left unset is undefined: a null view.
-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
-                            return false;
-                        }
-                        continue;
-                    };
-                    // The shader adds the bytes a raw view begins early by.
-                    let biased = srv
-                        && t.host.user_data.iter().any(|u| {
-                            u.slot == slot
-                                && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
-                        });
-                    if tabled {
-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
-                            return false;
-                        }
-                        continue;
-                    }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
-                        continue;
-                    };
-                    if biased {
-                        gpu -= u64::from(self.host_word(
-                            compute,
-                            victory_shader::emit::USER_VIEW_BIAS,
-                            slot,
-                            0,
-                            None,
-                        ));
-                    }
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe {
-                        match (compute, srv) {
-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
-                        }
-                    }
-                }
-            }
-            for &(slot, param) in &stage.root_uavs {
-                if slot == victory_shader::emit::SLOT_FAULTS {
-                    // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, m.faults);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if slot == victory_shader::emit::SLOT_ATOMIC64_LOCKS {
-                    if let Some(va) = crate::host::host().and_then(|h| h.atomic64_locks_va()) {
-                        // SAFETY: an open list; the lock buffer lives as long as Host.
-                        unsafe {
-                            if compute {
-                                l.SetComputeRootUnorderedAccessView(param, va);
-                            } else {
-                                l.SetGraphicsRootUnorderedAccessView(param, va);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::View(address)) => Some(address),
-                    _ => {
-                        once!(slot, "a shader writes through a root view the title did not set");
-                        None
-                    }
-                };
-                if !self.root_uav(list, address, param, compute, writes) {
-                    return false;
-                }
             }
         }
         // Depth textures it writes through unordered access: their colour
@@ -3755,11 +3898,26 @@ impl State {
     }
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
+    /// programs are one-dimensional). Routes through the Mesh-to-Compute
+    /// emulation path when the bound host pipeline has `mesh_emul`.
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.mesh_emul.is_some()
+        {
+            let ran = !crate::pipeline::is_skipped(self.pipeline as This)
+                && mesh_test() != 1
+                && mesh_kept(self.pipeline)
+                && self.dispatch_mesh_emul(list, p, x);
+            if !ran {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -3791,6 +3949,368 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Executes a console mesh dispatch of `x` groups via the Mesh-to-Compute
+    /// emulation path: CS geometry generation into intermediate ring buffers,
+    /// resource barriers, and `DrawIndexedInstanced` through the synthetic
+    /// vertex-puller + title pixel shader.
+    fn dispatch_mesh_emul(&mut self, list: &HostList, p: &HostPipeline, x: u32) -> bool {
+        if crate::diag::is_device_lost() {
+            return false;
+        }
+        let Some(emul) = p.mesh_emul.as_deref() else {
+            return false;
+        };
+        if x == 0 {
+            return true;
+        }
+        let Some(pool) = crate::host::host().and_then(|h| h.mesh_emul_pool()) else {
+            once!("mesh emulation pool unavailable: dropping emulated mesh dispatch");
+            return false;
+        };
+        let chunks = crate::mesh_emul::plan_chunks(x, &emul.layout, pool.config());
+        if chunks.is_empty() {
+            once!("mesh shader output exceeds emulation ring buffer capacity: dropping draw");
+            return false;
+        }
+        crate::diag::note_draw();
+        crate::diag::note_mesh_emul_draw();
+        self.early_textures(list, p, false);
+        if crate::host::walls_trace() {
+            self.walls_census(p, false);
+        }
+        self.ensure_heaps_bound(list, p);
+
+        let l = &list.list;
+        let has_prims = emul.layout.prim_stride > 0;
+        let ib_view = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: pool.indices_va(),
+            SizeInBytes: pool.indices_bytes(),
+            Format: DXGI_FORMAT_R32_UINT,
+        };
+        let tested = if self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            0
+        };
+
+        for chunk in chunks {
+            TESTED_DEPTH.set((tested, false));
+            let meta_va = pool.write_meta(0, 0, 0, chunk.group_offset);
+            let bindings = MeshEmulBindings {
+                meta_va,
+                verts_va: pool.verts_va(),
+                indices_va: pool.indices_va(),
+                prims_va: pool.prims_va(),
+            };
+
+            // Pass 1: Compute shader generates vertices, indices, and optional prim attrs.
+            // SAFETY: open list; live CS root signature and PSO from `EmulatedMeshPipeline`.
+            unsafe {
+                l.SetComputeRootSignature(&emul.cs_root);
+                l.SetPipelineState(&emul.cs_pso);
+            }
+            list.bind_pipeline(&p.name, &emul.cs_pso, &emul.cs_root);
+            if !self.bind_stage(list, &emul.cs_stage, false, true, Some(bindings)) {
+                self.host_pipeline = 0;
+                self.host_roots = [0; 2];
+                return false;
+            }
+            // SAFETY: open list with all CS roots bound; `chunk.groups <= 65535`.
+            unsafe { l.Dispatch(chunk.groups, 1, 1) };
+
+            // Sync ring buffers from CS UAV writes to Graphics reads.
+            pool.transition_to_graphics(l, has_prims);
+
+            // Pass 2: Graphics vertex-puller + title pixel shader rasterizes triangles.
+            // SAFETY: open list; live GFX root signature and PSO.
+            unsafe {
+                l.SetGraphicsRootSignature(&emul.gfx_root);
+                l.SetPipelineState(&emul.gfx_pso);
+                l.SetGraphicsRootShaderResourceView(emul.vs_meta_param, meta_va);
+                l.SetGraphicsRootShaderResourceView(emul.vs_verts_param, pool.verts_va());
+            }
+            list.bind_pipeline(&p.name, &emul.gfx_pso, &emul.gfx_root);
+            if let Some(ps_stage) = &emul.ps_stage
+                && !self.bind_stage(list, ps_stage, false, false, Some(bindings))
+            {
+                pool.transition_to_compute(l, has_prims);
+                self.host_pipeline = 0;
+                self.host_roots = [0; 2];
+                return false;
+            }
+            self.prepare_targets_for_draw(list);
+            let index_count = chunk.groups.saturating_mul(emul.layout.max_primitives).saturating_mul(3);
+            self.mesh_scissor(list, true);
+            // SAFETY: open list; index buffer and GFX pipeline/root are bound.
+            unsafe {
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                l.IASetIndexBuffer(Some(&ib_view));
+                l.DrawIndexedInstanced(index_count, 1, 0, 0, 0);
+            }
+            self.mesh_scissor(list, false);
+
+            // Restore ring buffers back to UAV for the next chunk/draw.
+            pool.transition_to_compute(l, has_prims);
+        }
+
+        list.twins_written();
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        if self.topology_set && self.topology != 4 {
+            self.set_topology(list, self.topology);
+        }
+        self.drew(Some(p));
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Executes an indirect console mesh dispatch (`ExecuteIndirect(DISPATCH_MESH)`)
+    /// through the Mesh-to-Compute emulation path without CPU readback or
+    /// hardware `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_mesh_emul(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        bounded: &ID3D12Resource,
+        at: u64,
+        stride: u32,
+        max: u32,
+        count: Option<(&ID3D12Resource, u64)>,
+    ) -> bool {
+        if crate::diag::is_device_lost() {
+            return false;
+        }
+        let Some(emul) = p.mesh_emul.as_deref() else {
+            return false;
+        };
+        if max == 0 {
+            return true;
+        }
+        let Some(pool) = crate::host::host().and_then(|h| h.mesh_emul_pool()) else {
+            once!("mesh emulation pool unavailable: dropping indirect mesh dispatch");
+            return false;
+        };
+        let Some(prep) = pool.indirect.as_ref() else {
+            once!("mesh emulation indirect prep shader unavailable: dropping indirect mesh dispatch");
+            return false;
+        };
+        let max_groups = crate::mesh_emul::max_groups_per_chunk(&emul.layout, pool.config());
+        if max_groups == 0 {
+            once!("mesh shader output exceeds emulation ring buffer capacity: dropping indirect mesh");
+            return false;
+        }
+        // SAFETY: live D3D12 buffer from `indirect::bound`.
+        let src_base = unsafe { bounded.GetGPUVirtualAddress() };
+        let (src_va, src_offset) = if at <= u64::from(u32::MAX) {
+            (src_base, at as u32)
+        } else {
+            let Some(rebased) = src_base.checked_add(at) else {
+                return false;
+            };
+            (rebased, 0u32)
+        };
+        let (count_va, has_count, count_offset) = match count {
+            Some((buf, off)) => {
+                // SAFETY: live D3D12 count buffer.
+                let base = unsafe { buf.GetGPUVirtualAddress() };
+                if off <= u64::from(u32::MAX) {
+                    (base, 1u32, off as u32)
+                } else {
+                    let Some(rebased) = base.checked_add(off) else {
+                        return false;
+                    };
+                    (rebased, 1u32, 0u32)
+                }
+            }
+            None => (src_va, 0u32, 0u32),
+        };
+
+        crate::diag::note_draw();
+        crate::diag::note_mesh_emul_draw();
+        self.early_textures(list, p, false);
+        if crate::host::walls_trace() {
+            self.walls_census(p, false);
+        }
+        self.ensure_heaps_bound(list, p);
+
+        let l = &list.list;
+        let has_prims = emul.layout.prim_stride > 0;
+        let ib_view = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: pool.indices_va(),
+            SizeInBytes: pool.indices_bytes(),
+            Format: DXGI_FORMAT_R32_UINT,
+        };
+        let tested = if self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            0
+        };
+        let meta_va = prep.args_va + crate::mesh_emul::INDIRECT_META_OFFSET;
+        let bindings = MeshEmulBindings {
+            meta_va,
+            verts_va: pool.verts_va(),
+            indices_va: pool.indices_va(),
+            prims_va: pool.prims_va(),
+        };
+        let args_read_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+        // `bounded` rests in INDIRECT_ARGUMENT; promote to NON_PIXEL_SHADER_RESOURCE
+        // while the prep compute shader reads it, then restore afterwards.
+        // SAFETY: open list; `bounded` was left in INDIRECT_ARGUMENT by `indirect::bound`.
+        unsafe {
+            l.ResourceBarrier(&[transition(
+                bounded,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+
+        let record_limit = max.min(64);
+        if max > record_limit {
+            once!(max, "emulated indirect mesh multi-draw clamped to 64 records");
+        }
+        let mut ok = true;
+        for record_index in 0..record_limit {
+            TESTED_DEPTH.set((tested, false));
+            let constants = [
+                max_groups,
+                emul.layout.max_primitives,
+                src_offset,
+                has_count,
+                count_offset,
+                record_index,
+                stride,
+            ];
+            // Step 1: GPU-side prep expands DispatchMesh args -> Dispatch + DrawIndexed + Meta.
+            // SAFETY: open list; `prep` PSO, root signature, and `args_buf` live on Host.
+            unsafe {
+                l.SetComputeRootSignature(&prep.root);
+                l.SetPipelineState(&prep.pso);
+                l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, src_va);
+                l.SetComputeRootShaderResourceView(2, count_va);
+                l.SetComputeRootUnorderedAccessView(3, prep.args_va);
+                l.Dispatch(1, 1, 1);
+                l.ResourceBarrier(&[transition(
+                    &prep.args_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    args_read_state,
+                )]);
+            }
+
+            // Step 2: Run lowered CS mesh shader indirectly.
+            // SAFETY: open list; live CS root signature and PSO.
+            unsafe {
+                l.SetComputeRootSignature(&emul.cs_root);
+                l.SetPipelineState(&emul.cs_pso);
+            }
+            list.bind_pipeline(&p.name, &emul.cs_pso, &emul.cs_root);
+            if !self.bind_stage(list, &emul.cs_stage, false, true, Some(bindings)) {
+                // SAFETY: restore `args_buf` back to UNORDERED_ACCESS before aborting.
+                unsafe {
+                    l.ResourceBarrier(&[transition(
+                        &prep.args_buf,
+                        args_read_state,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+                ok = false;
+                break;
+            }
+            // SAFETY: open list; `args_buf` is in INDIRECT_ARGUMENT.
+            unsafe {
+                l.ExecuteIndirect(
+                    &prep.dispatch_sig,
+                    1,
+                    &prep.args_buf,
+                    crate::mesh_emul::INDIRECT_DISPATCH_OFFSET,
+                    None,
+                    0,
+                );
+            }
+
+            // Step 3: Transition intermediate rings CS UAV -> Graphics reads.
+            pool.transition_to_graphics(l, has_prims);
+
+            // Step 4: Run synthetic vertex-puller + pixel shader indirectly.
+            // SAFETY: open list; live GFX root signature and PSO.
+            unsafe {
+                l.SetGraphicsRootSignature(&emul.gfx_root);
+                l.SetPipelineState(&emul.gfx_pso);
+                l.SetGraphicsRootShaderResourceView(emul.vs_meta_param, meta_va);
+                l.SetGraphicsRootShaderResourceView(emul.vs_verts_param, pool.verts_va());
+            }
+            list.bind_pipeline(&p.name, &emul.gfx_pso, &emul.gfx_root);
+            if let Some(ps_stage) = &emul.ps_stage
+                && !self.bind_stage(list, ps_stage, false, false, Some(bindings))
+            {
+                pool.transition_to_compute(l, has_prims);
+                // SAFETY: restore `args_buf` back to UNORDERED_ACCESS before aborting.
+                unsafe {
+                    l.ResourceBarrier(&[transition(
+                        &prep.args_buf,
+                        args_read_state,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+                ok = false;
+                break;
+            }
+            self.prepare_targets_for_draw(list);
+            self.mesh_scissor(list, true);
+            // SAFETY: open list; IB, topology, GFX pipeline/root, and indirect args ready.
+            unsafe {
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                l.IASetIndexBuffer(Some(&ib_view));
+                l.ExecuteIndirect(
+                    &prep.draw_indexed_sig,
+                    1,
+                    &prep.args_buf,
+                    crate::mesh_emul::INDIRECT_DRAW_OFFSET,
+                    None,
+                    0,
+                );
+            }
+            self.mesh_scissor(list, false);
+
+            // Step 5: Restore intermediate rings and `args_buf` back to UAV state.
+            pool.transition_to_compute(l, has_prims);
+            // SAFETY: open list; `args_buf` was in `args_read_state`.
+            unsafe {
+                l.ResourceBarrier(&[transition(
+                    &prep.args_buf,
+                    args_read_state,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+        }
+
+        // Restore `bounded` back to INDIRECT_ARGUMENT for `indirect::bound` / `self.window`.
+        // SAFETY: open list; `bounded` was transitioned to NON_PIXEL_SHADER_RESOURCE above.
+        unsafe {
+            l.ResourceBarrier(&[transition(
+                bounded,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            )]);
+        }
+
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        if self.topology_set && self.topology != 4 {
+            self.set_topology(list, self.topology);
+        }
+        if ok {
+            list.twins_written();
+            self.drew(Some(p));
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        ok
     }
 
     /// The walls trace (`crate::host::walls_trace`): one log line per
@@ -4516,12 +5036,18 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return false;
+        let is_mesh_emul = kind == MESH && p.mesh_emul.is_some();
+        let signature = if is_mesh_emul {
+            None
+        } else {
+            let Some(sig) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+                .then(|| host_signature(kind, stride))
+                .flatten()
+            else {
+                why("no host signature");
+                return false;
+            };
+            Some(sig)
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
@@ -4633,6 +5159,17 @@ impl State {
                 });
                 (bounded, 0)
             }
+        };
+        if is_mesh_emul {
+            let count_ref = counter.as_ref().map(|(s, off)| (&s.buffer, s.offset(*off)));
+            let ok = self.execute_indirect_mesh_emul(list, p, &bounded, at, stride, max, count_ref);
+            if !ok {
+                why("emulated indirect mesh failed");
+            }
+            return ok;
+        }
+        let Some(signature) = signature else {
+            return false;
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),

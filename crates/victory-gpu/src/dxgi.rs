@@ -229,9 +229,11 @@ const _: () = assert!(size_of::<Mode>() == 32);
 
 /// The size of the display the console reports: `VICTORY_DISPLAY_MODE=WxH`
 /// if set (as a console reports the television it is plugged into: a
-/// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
-/// shortcut: not yet the host display's own size by default; make it so
-/// once a title is seen to render for the mode it is given.
+/// Series X on a 1080p set lists a 1080p mode). When unset, defaults to
+/// 1280x720 on constrained 16 GB UMA GPUs (e.g. Intel Iris Xe) or when
+/// `VICTORY_FORCE_CONVENTIONAL_RENDERER=1` / `VICTORY_DISABLE_GPU_ADVANCED_FEATURES=1`
+/// is active so cutscene render-target budgets and frame times stay safely
+/// below Windows' 2s TDR timeout; discrete GPUs keep 3840x2160.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -239,11 +241,29 @@ fn display_size() -> (u32, u32) {
             let (w, h) = v.trim().split_once(['x', 'X'])?;
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
         });
-        let size = match asked {
-            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
-            _ => (3840, 2160),
+        let (size, reason) = match asked {
+            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => {
+                ((w, h), "VICTORY_DISPLAY_MODE")
+            }
+            _ => {
+                #[cfg(windows)]
+                let conservative = crate::host::host().is_some_and(|h| {
+                    let c = h.caps();
+                    c.constrained_uma || c.force_conventional_renderer || c.disable_advanced_features
+                });
+                #[cfg(not(windows))]
+                let conservative = false;
+                if conservative {
+                    (
+                        (1280, 720),
+                        "constrained UMA / conventional default (override with VICTORY_DISPLAY_MODE=WxH)",
+                    )
+                } else {
+                    ((3840, 2160), "default")
+                }
+            }
         };
-        tracing::info!(width = size.0, height = size.1, "display mode reported to the title");
+        tracing::info!(width = size.0, height = size.1, reason, "display mode reported to the title");
         size
     })
 }

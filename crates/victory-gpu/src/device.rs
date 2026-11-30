@@ -406,7 +406,19 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
     if let Some(host) = crate::host::host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            return e.code().0;
+            let hr = e.code().0;
+            if crate::diag::mark_device_lost() {
+                let (sym, hint) = crate::diag::describe_hresult(hr);
+                tracing::error!(
+                    hr = format_args!("{hr:#010x}"),
+                    symbol = sym,
+                    hint,
+                    stage = %crate::diag::stage_snapshot(),
+                    "title queried GetDeviceRemovedReason on a lost host GPU device"
+                );
+                crate::host::log_removal_context();
+            }
+            return hr;
         }
     }
     S_OK

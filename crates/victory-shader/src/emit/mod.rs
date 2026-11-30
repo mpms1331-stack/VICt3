@@ -91,6 +91,7 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+pub mod mesh_emul;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -120,6 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use mesh_emul::{EmulSigElem, EmulatedMeshInfo, MeshEmulLayout, build_vertex_puller_vs};
 pub use rect::rect_list_gs;
 pub use shader::{
     ATOMIC64_LOCK_WORDS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
@@ -359,6 +361,10 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Present when a console mesh shader (`ms_6_6`) was lowered to a compute
+    /// shader (`cs_6_6`) + synthetic `vs_6_6` vertex puller for GPUs without
+    /// hardware Mesh Shaders (e.g. Intel Iris Xe).
+    pub mesh_emul: Option<EmulatedMeshInfo>,
 }
 
 impl HostShader {
@@ -404,6 +410,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     }
+}
+
+/// Translates a pixel shader container paired with an emulated mesh shader
+/// whose `layout.prim_stride > 0`, rewriting any per-primitive (`PSG1`) input
+/// loads to fetch from `SLOT_MESH_PRIMS` indexed by `SV_PrimitiveID` +
+/// `SLOT_MESH_META`.
+pub fn translate_ps_for_mesh_emul(
+    container: &[u8],
+    layout: &MeshEmulLayout,
+) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_emul_ps_prims(layout, || translate(container))
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -896,6 +913,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        mesh_emul: l.mesh_emul,
     };
     Ok((shader, wave_size))
 }
@@ -1678,6 +1696,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            mesh_emul: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1690,6 +1709,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                mesh_emul: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2299,6 +2319,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            mesh_emul: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2452,6 +2473,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                mesh_emul: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -2868,6 +2890,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            mesh_emul: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

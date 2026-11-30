@@ -90,20 +90,26 @@ pub(crate) fn level() -> u8 {
         if let Ok(raw) = std::env::var("VICTORY_INPLACE") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
-                return trimmed.parse().unwrap_or(0);
+                let parsed = trimmed.parse().unwrap_or(0);
+                if parsed > 0 {
+                    tracing::info!(
+                        level = parsed,
+                        "VICTORY_INPLACE explicitly enabled by user (experimental OpenExistingHeapFromAddress1 path)"
+                    );
+                }
+                return parsed;
             }
         }
-        // On Cache-Coherent UMA (e.g. Intel Iris Xe), stage 1 opens committed
-        // private-memory windows outside title buffers in place (zero-copy) and
-        // stays compatible with late-wait. Set VICTORY_INPLACE=0 to disable.
-        if crate::host::host().is_some_and(|h| h.uma_optimizations() && h.is_cache_coherent_uma()) {
+        // Keep OpenExistingHeapFromAddress1 OFF by default even on Cache-Coherent UMA:
+        // on Intel Xe-LP WDDM drivers, pinning live title VirtualAlloc pages into
+        // cross-adapter UAV heaps can trigger GPU page faults (0x887A0005) when titles
+        // stream or reprotect cutscene memory. Users can still opt in via VICTORY_INPLACE=1.
+        if crate::host::host().is_some_and(|h| h.is_uma()) {
             tracing::info!(
-                "cache-coherent UMA detected: defaulting VICTORY_INPLACE=1 (zero-copy private windows; set VICTORY_INPLACE=0 to disable)"
+                "UMA detected: keeping VICTORY_INPLACE=0 by default for stability (set VICTORY_INPLACE=1 to test zero-copy windows)"
             );
-            1
-        } else {
-            0
         }
+        0
     })
 }
 

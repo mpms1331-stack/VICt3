@@ -14,7 +14,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{
+    EmulSigElem, EmulatedMeshInfo, HostShader, MeshEmulLayout, StaticSampler, UserData,
+};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -75,6 +77,14 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_MESH_EMUL",
+            "VICTORY_FP64_EMUL",
+            "VICTORY_ATOMIC64_EMUL",
+            "VICTORY_WAVE_RELAX",
+            "VICTORY_FORCE_CONVENTIONAL_RENDERER",
+            "VICTORY_DISABLE_MESH_SHADERS",
+            "VICTORY_FORCE_SHADER_FALLBACK",
+            "VICTORY_DISABLE_GPU_ADVANCED_FEATURES",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -92,6 +102,7 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    hash.update(&victory_shader::caps::target_caps().cache_bits().to_le_bytes());
     *hash.finalize().as_bytes()
 }
 
@@ -176,7 +187,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -267,6 +278,41 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    match &s.mesh_emul {
+        None => word(&mut out, 0),
+        Some(emul) => {
+            word(&mut out, 1);
+            let l = &emul.layout;
+            for v in [
+                l.max_vertices,
+                l.max_primitives,
+                l.threads_x,
+                l.vertex_stride,
+                l.prim_stride,
+            ] {
+                word(&mut out, v);
+            }
+            for elems in [&l.vertex_outputs, &l.prim_outputs] {
+                word(&mut out, elems.len() as u32);
+                for e in elems {
+                    let nb = e.name.as_bytes();
+                    word(&mut out, nb.len() as u32);
+                    out.extend(nb);
+                    word(&mut out, e.index);
+                    word(&mut out, u32::from(e.kind));
+                    word(&mut out, u32::from(e.comp));
+                    word(&mut out, u32::from(e.interp));
+                    word(&mut out, u32::from(e.cols));
+                    word(&mut out, e.row.unwrap_or(u32::MAX));
+                    word(&mut out, u32::from(e.col));
+                    word(&mut out, u32::from(e.usage));
+                    word(&mut out, e.byte_offset);
+                }
+            }
+            word(&mut out, emul.puller_vs_dxil.len() as u32);
+            out.extend(&emul.puller_vs_dxil);
+        }
+    }
     out
 }
 
@@ -335,6 +381,64 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let has_emul = r.word()?;
+    let mesh_emul = match has_emul {
+        0 => None,
+        1 => {
+            let max_vertices = r.word()?;
+            let max_primitives = r.word()?;
+            let threads_x = r.word()?;
+            let vertex_stride = r.word()?;
+            let prim_stride = r.word()?;
+            let read_elems = |r: &mut Reader<'_>| -> Option<Vec<EmulSigElem>> {
+                let count = r.word()? as usize;
+                let mut out = Vec::with_capacity(count.min(64));
+                for _ in 0..count {
+                    let name_bytes = r.list()?;
+                    let name = String::from_utf8(name_bytes).ok()?;
+                    let index = r.word()?;
+                    let kind = u8::try_from(r.word()?).ok()?;
+                    let comp = u8::try_from(r.word()?).ok()?;
+                    let interp = u8::try_from(r.word()?).ok()?;
+                    let cols = u8::try_from(r.word()?).ok()?;
+                    let row_raw = r.word()?;
+                    let row = (row_raw != u32::MAX).then_some(row_raw);
+                    let col = u8::try_from(r.word()?).ok()?;
+                    let usage = u8::try_from(r.word()?).ok()?;
+                    let byte_offset = r.word()?;
+                    out.push(EmulSigElem {
+                        name,
+                        index,
+                        kind,
+                        comp,
+                        interp,
+                        cols,
+                        row,
+                        col,
+                        usage,
+                        byte_offset,
+                    });
+                }
+                Some(out)
+            };
+            let vertex_outputs = read_elems(&mut r)?;
+            let prim_outputs = read_elems(&mut r)?;
+            let puller_vs_dxil = r.list()?;
+            Some(EmulatedMeshInfo {
+                layout: MeshEmulLayout {
+                    max_vertices,
+                    max_primitives,
+                    threads_x,
+                    vertex_stride,
+                    prim_stride,
+                    vertex_outputs,
+                    prim_outputs,
+                },
+                puller_vs_dxil,
+            })
+        }
+        _ => return None,
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -345,6 +449,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        mesh_emul,
     })
 }
 
@@ -379,6 +484,40 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            mesh_emul: Some(EmulatedMeshInfo {
+                layout: MeshEmulLayout {
+                    max_vertices: 64,
+                    max_primitives: 64,
+                    threads_x: 64,
+                    vertex_stride: 32,
+                    prim_stride: 16,
+                    vertex_outputs: vec![EmulSigElem {
+                        name: "SV_Position".into(),
+                        index: 0,
+                        kind: 3,
+                        comp: 9,
+                        interp: 4,
+                        cols: 4,
+                        row: Some(0),
+                        col: 0,
+                        usage: 15,
+                        byte_offset: 0,
+                    }],
+                    prim_outputs: vec![EmulSigElem {
+                        name: "PRIMDATA".into(),
+                        index: 0,
+                        kind: 0,
+                        comp: 5,
+                        interp: 1,
+                        cols: 1,
+                        row: Some(1),
+                        col: 0,
+                        usage: 1,
+                        byte_offset: 0,
+                    }],
+                },
+                puller_vs_dxil: b"DXBC puller".to_vec(),
+            }),
         }
     }
 

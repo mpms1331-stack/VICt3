@@ -300,10 +300,21 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let topo = crate::cores::topology();
+    let default_threads = topo.recommended_thin_threads();
+    let narrow = topo.narrow_p_cores();
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_threads)
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
-            crate::cores::keep_many_on_fast_cores("victory-list");
+            if narrow {
+                crate::cores::keep_on_efficiency_cores("victory-list");
+            } else {
+                crate::cores::keep_many_on_fast_cores("victory-list");
+            }
             crate::queue::no_drain_here();
             loop {
                 let recording = {
@@ -324,7 +335,7 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(threads, narrow_p_cores = narrow, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left

@@ -31,6 +31,7 @@ mod faultbook;
 mod cores;
 pub mod descriptor;
 pub mod device;
+pub mod diag;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
@@ -75,6 +76,7 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+pub(crate) mod mesh_emul;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]

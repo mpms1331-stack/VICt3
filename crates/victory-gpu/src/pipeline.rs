@@ -254,6 +254,12 @@ fn drop_dxil() -> bool {
 
 #[cfg(windows)]
 impl Shader {
+    /// Raw console shader container bytes (needed when patching a pixel shader
+    /// for Mesh-to-Compute per-primitive emulation).
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
         self.translated()?.dxil.lease(
             || {

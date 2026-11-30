@@ -66,6 +66,9 @@ pub(crate) struct Host {
     /// Lazily allocated 256 KiB zeroed UAV buffer for software 64-bit typed
     /// image atomic emulation (`SLOT_ATOMIC64_LOCKS`); untouched if unused.
     atomic64_locks: OnceLock<Option<ID3D12Resource>>,
+    /// Lazily allocated intermediate ring buffers for Mesh-to-Compute emulation;
+    /// untouched on GPUs with native hardware Mesh Shaders.
+    mesh_emul: OnceLock<Option<crate::mesh_emul::MeshEmulPool>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -941,25 +944,45 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    let first_loss = crate::diag::mark_device_lost();
     let mut text = what.to_string();
+    text.push_str(&format!("; [{}]", crate::diag::stage_snapshot()));
     if let Some(host) = host() {
         // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            text.push_str(&format!("; device removed: {e}"));
-            log_removal_context();
+        match unsafe { host.device.GetDeviceRemovedReason() } {
+            Err(e) => {
+                let hr = e.code().0;
+                let (sym, hint) = crate::diag::describe_hresult(hr);
+                text.push_str(&format!(
+                    "; GetDeviceRemovedReason={hr:#010x} ({sym}: {hint}; raw={e})"
+                ));
+                if first_loss {
+                    log_removal_context();
+                }
+            }
+            Ok(()) => {
+                text.push_str("; GetDeviceRemovedReason=S_OK (host/API/allocation failure)");
+            }
+        }
+        if let Some([lb, lu, sb, su]) = host.video_memory() {
+            text.push_str(&format!(
+                "; gpu_mem local={}/{}MB shared={}/{}MB",
+                lu >> 20,
+                lb >> 20,
+                su >> 20,
+                sb >> 20,
+            ));
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
-            None if host.messages.is_none() => text.push_str(
-                "; a diagnostics build with VICTORY_D3D12_DEBUG=1 names the command",
+            None if host.messages.is_none() && !dred_any() => text.push_str(
+                "; set VICTORY_GPU_DIAGNOSTICS=1 (or VICTORY_D3D12_DRED=light / VICTORY_D3D12_DEBUG=1) for DRED fault VA and command breadcrumbs",
             ),
             None => {}
         }
     }
     tracing::error!("{text}");
-    // Tests have no log: the reason goes to their output.
-    #[cfg(test)]
-    eprintln!("host GPU failure: {text}");
+    eprintln!("VIctory GPU FAILURE (0x887A0005): {text}");
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
@@ -988,10 +1011,12 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    crate::diag::enter(crate::diag::GpuStage::DeviceCreate);
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
-        // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        // Debug layer works in release builds too when explicitly requested via
+        // VICTORY_D3D12_DEBUG=1 or VICTORY_GPU_DIAGNOSTICS=debug.
+        let debug = crate::diag::debug_layer_requested();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -1016,8 +1041,8 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("GPU-based validation on");
             }
         }
-        // Diagnostics: device-removed data (the command that faulted, the
-        // faulting address), read when the device is removed.
+        // Device-removed extended data (DRED): enabled in release builds too
+        // whenever VICTORY_GPU_DIAGNOSTICS=1 or VICTORY_D3D12_DRED=faults|light|1.
         if dred_any() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
@@ -1028,19 +1053,18 @@ fn create() -> windows::core::Result<Host> {
                 }
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 tracing::info!(
+                    mode = ?crate::diag::dred_mode(),
                     breadcrumbs = dred_on() || dred_light(),
                     markers = dred_on(),
-                    "crash tracing on (device-removed data)"
+                    "GPU crash tracing enabled (DRED page faults / auto breadcrumbs)"
                 );
             } else {
-                tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
+                tracing::warn!("GPU crash tracing requested (DRED), but ID3D12DeviceRemovedExtendedDataSettings is unavailable");
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        // Diagnostics: the software adapter, on which a shader's wild access
-        // is an access violation in this process (a crash report with the
-        // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
+        // Software adapter fallback when explicitly requested (`VICTORY_D3D12_WARP=1`).
+        if crate::switch::on("VICTORY_D3D12_WARP") {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
@@ -1050,6 +1074,7 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        crate::diag::enter(crate::diag::GpuStage::BackendInit);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1135,6 +1160,7 @@ fn create() -> windows::core::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             atomic64_locks: OnceLock::new(),
+            mesh_emul: OnceLock::new(),
         })
     }
 }
@@ -1812,37 +1838,26 @@ fn record_twin_copy(
     }
 }
 
-/// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
-/// builds).
+/// Whether full device-removed data (breadcrumbs + markers) is on.
 pub(crate) fn dred_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
+    crate::diag::dred_mode() == crate::diag::DredMode::Full
 }
 
-/// Breadcrumbs and the faulting address, but no markers and no texts
-/// (`VICTORY_D3D12_DRED=light`): which list a removed device stopped in, at
-/// which of its commands, and the pipelines the list binds; formatting a text
-/// for every command is what makes the whole of it slow.
+/// Breadcrumbs and the faulting address, without per-op text markers
+/// (`VICTORY_D3D12_DRED=light` or `VICTORY_GPU_DIAGNOSTICS=1` in release).
 pub(crate) fn dred_light() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
-    })
+    crate::diag::dred_mode() == crate::diag::DredMode::Light
 }
 
-/// Any of the three.
+/// Any of the three DRED modes (`Full`, `Light`, or `FaultsOnly`).
 pub(crate) fn dred_any() -> bool {
-    dred_on() || dred_light() || dred_faults()
+    crate::diag::dred_mode() != crate::diag::DredMode::Off
 }
 
 /// Whether only the faulting address of a removed device is kept
-/// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
+/// (`VICTORY_D3D12_DRED=faults` or `VICTORY_GPU_DIAGNOSTICS=faults`).
 pub(crate) fn dred_faults() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
-    })
+    crate::diag::dred_mode() == crate::diag::DredMode::FaultsOnly
 }
 
 /// The lists alive while device-removed data is on, by the number their name
@@ -4132,13 +4147,14 @@ impl Host {
     }
 
     /// Whether console mesh shaders can run (either natively or via compute emulation).
+    #[allow(dead_code)]
     pub(crate) fn mesh_supported(&self) -> bool {
         self.caps.mesh_supported()
     }
 
-    /// Whether the host GPU supports the depth bounds test.
+    /// Whether the host GPU supports the depth bounds test (and advanced features are not disabled).
     pub(crate) fn depth_bounds(&self) -> bool {
-        self.caps.raw.depth_bounds_test
+        self.caps.raw.depth_bounds_test && !self.caps.disable_advanced_features
     }
 
     /// Whether the host GPU uses unified memory architecture (shared system RAM).
@@ -4147,6 +4163,7 @@ impl Host {
     }
 
     /// Whether the host GPU is Cache-Coherent UMA (e.g. Intel Iris Xe).
+    #[allow(dead_code)]
     pub(crate) fn is_cache_coherent_uma(&self) -> bool {
         self.caps.is_cache_coherent_uma()
     }
@@ -4204,6 +4221,22 @@ impl Host {
         });
         // SAFETY: committed buffer lives as long as Host.
         res.as_ref().map(|r| unsafe { r.GetGPUVirtualAddress() })
+    }
+
+    /// Lazily allocated intermediate GPU ring pool for Mesh-to-Compute emulation.
+    pub(crate) fn mesh_emul_pool(&self) -> Option<&crate::mesh_emul::MeshEmulPool> {
+        self.mesh_emul
+            .get_or_init(|| {
+                let cfg = crate::mesh_emul::MeshRingConfig::for_caps(self.caps.constrained_uma);
+                match crate::mesh_emul::MeshEmulPool::new(&self.device, cfg) {
+                    Ok(pool) => Some(pool),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not allocate Mesh-to-Compute emulation ring pool");
+                        None
+                    }
+                }
+            })
+            .as_ref()
     }
 
     /// A new list, open for recording.
@@ -5672,6 +5705,10 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        if crate::diag::is_device_lost() {
+            return None;
+        }
+        crate::diag::note_submission();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6175,9 +6212,11 @@ impl Host {
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
+                    let op_code = history[done as usize].0;
                     text.push_str(&format!(
-                        "; a list stopped at command {done} of {} (op {})",
-                        p.BreadcrumbCount, history[done as usize].0
+                        "; a list stopped at command {done} of {} ({} / op {op_code})",
+                        p.BreadcrumbCount,
+                        crate::diag::dred_op_name(op_code),
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
@@ -9206,6 +9245,10 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        if crate::diag::is_device_lost() {
+            return None;
+        }
+        crate::diag::note_present();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

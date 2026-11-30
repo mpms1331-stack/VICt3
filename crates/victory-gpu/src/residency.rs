@@ -101,6 +101,7 @@ pub(crate) fn constrained_uma() -> bool {
     crate::host::host().is_some_and(|h| h.caps().constrained_uma)
 }
 
+#[cfg(test)]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     next_pressure_for(was, physical, commit, false)
 }
@@ -136,6 +137,20 @@ fn effective_gpu_shared_usage(local_budget: u64, local_used: u64, shared_budget:
     }
 }
 
+fn clamp_budget(budget: u64, max_gpu_memory_bytes: Option<u64>) -> u64 {
+    match max_gpu_memory_bytes {
+        Some(cap) if cap > 0 => {
+            if budget == 0 {
+                cap
+            } else {
+                budget.min(cap)
+            }
+        }
+        _ => budget,
+    }
+}
+
+#[cfg(test)]
 fn next_shared_pressure(was_pressured: bool, was_critical: bool, shared_budget: u64, shared_used: u64) -> (bool, bool) {
     next_shared_pressure_for(was_pressured, was_critical, shared_budget, shared_used, false)
 }
@@ -164,8 +179,10 @@ fn next_shared_pressure_for(
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let uma_16gb = constrained_uma();
+    let max_gpu_cap = crate::host::host().and_then(|h| h.caps().max_gpu_memory_bytes);
     if let Some([local_budget, local_used, shared_budget, shared_used]) = crate::host::host().and_then(|h| h.video_memory()) {
-        let (eff_budget, eff_used) = effective_gpu_shared_usage(local_budget, local_used, shared_budget, shared_used);
+        let (raw_budget, eff_used) = effective_gpu_shared_usage(local_budget, local_used, shared_budget, shared_used);
+        let eff_budget = clamp_budget(raw_budget, max_gpu_cap);
         let was_sp = SHARED_PRESSURED.load(Ordering::Relaxed);
         let was_sc = SHARED_CRITICAL.load(Ordering::Relaxed);
         let (sp, sc) = next_shared_pressure_for(was_sp, was_sc, eff_budget, eff_used, uma_16gb);
@@ -288,6 +305,11 @@ mod tests {
         // Discrete GPU still uses NON_LOCAL when shared_budget > 0.
         assert_eq!(effective_gpu_shared_usage(12 * GIB, 11 * GIB, 16 * GIB, 4 * GIB), (16 * GIB, 4 * GIB));
         assert_eq!(next_shared_pressure(false, false, 16 * GIB, 4 * GIB), (false, false));
+
+        // VICTORY_MAX_GPU_MEMORY_MB clamps the effective budget down for earlier trimming.
+        let capped = clamp_budget(8 * GIB, Some(4 * GIB));
+        assert_eq!(capped, 4 * GIB);
+        assert_eq!(next_shared_pressure_for(false, false, capped, 3584 * MIB, true), (true, true));
     }
 
     #[test]

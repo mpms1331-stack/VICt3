@@ -209,8 +209,8 @@ impl Blob {
     /// The library file in `dir`: a library a save left beside it
     /// ([`NEXT_FILE`]) takes its place first.
     fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
+        let path = dir.join(library_file_name());
+        let next = dir.join(next_file_name());
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
@@ -453,6 +453,26 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
+/// Profile-isolated PSO cache filename (`host-pipelines-<profile_hash>.bin`).
+/// Prevents stale or incompatible driver/mode PSO blobs (e.g. switching
+/// between native mesh, emulated mesh, or Intel IGC driver updates) from
+/// being loaded and triggering `DXGI_ERROR_DEVICE_REMOVED` / `E_INVALIDARG`.
+/// Falls back to `LIBRARY_FILE` when no host device is active (unit tests).
+fn library_file_name() -> String {
+    match crate::host::host() {
+        Some(h) => format!("host-pipelines-{:016x}.bin", h.caps().profile_hash),
+        None => LIBRARY_FILE.to_owned(),
+    }
+}
+
+/// Companion `.next` filename matching [`library_file_name`].
+fn next_file_name() -> String {
+    match crate::host::host() {
+        Some(h) => format!("host-pipelines-{:016x}.next", h.caps().profile_hash),
+        None => NEXT_FILE.to_owned(),
+    }
+}
+
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
@@ -597,7 +617,7 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    let tmp = dir.join(library_file_name()).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -632,7 +652,7 @@ pub(crate) fn save(now: bool) {
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
+        let in_place = !dir.join(next_file_name()).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -687,7 +707,8 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    std::fs::rename(tmp, dir.join(library_file_name()))
+        .or_else(|_| std::fs::rename(tmp, dir.join(next_file_name())))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
