@@ -2202,7 +2202,8 @@ impl<'a> Lower<'a> {
                 let span = 1u32 << step;
                 let bit = self.s.m.i32(span);
                 let base_mask = self.s.m.i32(!(span - 1));
-                let partner_base = self.s.m.bin(c, Bin::And, self.s.m.bin(c, Bin::Xor, lane, bit), base_mask);
+                let lane_xor = self.s.m.bin(c, Bin::Xor, lane, bit);
+                let partner_base = self.s.m.bin(c, Bin::And, lane_xor, base_mask);
                 let in_wave = self.s.m.cmp(c, pred::IULT, partner_base, lane_count);
                 let k31 = self.s.m.i32(31);
                 let k32 = self.s.m.i32(32);

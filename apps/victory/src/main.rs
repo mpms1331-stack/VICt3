@@ -214,6 +214,9 @@ enum Command {
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
     Warm {
+        /// Optional game directories to pre-translate shaders from before warming pipelines
+        /// (matches XSEmu launcher's `victory.exe warm --jobs <N> <gameDir>` invocation).
+        paths: Vec<PathBuf>,
         /// Processes at once (default: two thirds of the logical cores).
         #[arg(long)]
         jobs: Option<usize>,
@@ -320,7 +323,12 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { paths, jobs, limit, again, used, these } => {
+            if !paths.is_empty() && these.is_none() {
+                translate::precompile(paths, jobs)?;
+            }
+            warm::run(jobs, limit, again, used, these)
+        }
         Command::Run {
             exe,
             unimplemented,
